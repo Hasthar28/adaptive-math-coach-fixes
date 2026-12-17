@@ -68,3 +68,17 @@ Các việc dưới đây đã được tìm ra khi rà soát nhưng chưa làm,
 
 - `AMC_LEARNER_TOKEN_SECRET`: nên đặt rõ ràng. Thiếu nó thì token ký bằng URL DB hoặc Blob token; đổi mật khẩu DB/Blob sẽ đăng xuất mọi học sinh. `/api/health` cảnh báo khi đang dùng khóa tạm.
 - `AMC_ANSWER_KEY_SECRET`: tương tự cho khóa đáp án.
+
+## 9. Tính năng mới cho phần gợi ý học (chờ duyệt)
+
+Plan chi tiết, đã đối chiếu code: [PLAN_GOI_Y_HOC.md](PLAN_GOI_Y_HOC.md). Ba tính năng đề xuất:
+- **F1: Gói luyện hôm nay**, tối đa 3 mục.
+- **F2: Theo dõi lỗi nhầm lặp lại.**
+- **F3: Mục tiêu có hạn.**
+
+Chưa có dòng code nào. Cần quyết:
+
+- a) **Phạm vi:** làm cả F1–F3, hay đổi F3 lấy "bài xác nhận thành thạo"? Phương án này nhẹ hơn và không cần lưu thêm.
+- b) **Migration 011:** thêm 2 bảng `amc_learner_misconceptions` và `amc_learner_goals`. Không duyệt thì F2 và F3 chỉ chạy ở chế độ local-fs. Đây là migration khác hẳn migration 011 cũ ở việc 2, vốn chưa từng được tạo.
+- c) **Chế độ Blob:** tắt F2 và F3 cho tới khi quyết việc 1 (Blob công khai). Không lưu lỗi nhầm hay mục tiêu vào hồ sơ học sinh.
+- d) **Chi phí LLM của F1:** làm lại một kỹ năng đã nộp trong cùng phiên phải sinh quiz mới (`refresh: true`). Nếu không, quiz cũ bị coi là nộp lại và không được tính điểm, theo cơ chế sửa lỗi 4. Chấp nhận tốn thêm 1 lần gọi LLM mỗi lần như vậy, hay giới hạn mỗi kỹ năng 1 lần mỗi ngày?
