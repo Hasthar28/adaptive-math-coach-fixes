@@ -1,0 +1,163 @@
+import { NextRequest, NextResponse } from "next/server";
+import { errorResponse, readJsonBody } from "@/lib/api-errors";
+
+export const maxDuration = 60;
+import { callLlmJson, hasLlmKey, withLlmRequestKey, setLlmCacheRefresh } from "@/lib/llm";
+import { logError } from "@/lib/log-safe";
+import {
+  LLM_QUIZ_FAILED_TEXT,
+  isNonRetryableLlmError,
+  llmFailureResponse,
+} from "@/lib/llm-failure";
+import {
+  MIN_PRACTICE_QUESTIONS,
+  parsePracticeQuestions,
+} from "@/lib/practice-questions";
+import { getMisconceptionsForComponent } from "@/lib/misconceptions";
+import {
+  pickPracticeMisconceptions,
+  tagMisconceptionItems,
+} from "@/lib/practice-misconceptions";
+
+import { cacheQuiz, loadMastery } from "@/lib/mastery";
+import { resolveSkillLabel } from "@/lib/session-skill";
+import { getStandardIndex } from "@/lib/data/learning-components";
+import { publicPracticeQuestion } from "@/lib/practice-questions";
+import type { PracticeQuestion } from "@/lib/types/quiz";
+
+type LlmQuiz = {
+  questions?: Array<{
+    question?: string;
+    type?: string;
+    options?: string[];
+    correct_answer?: string;
+    explanation?: string;
+    misconception_id?: string;
+  }>;
+};
+
+const QUIZ_SYSTEM_PROMPT = `You write a SHORT student-facing quick quiz for ONE math skill.
+Audience: the student. Friendly wording. US grade-appropriate.
+Return ONLY JSON:
+{"questions":[{"question":"...","type":"multiple_choice","options":["A) ...","B) ...","C) ...","D) ..."],"correct_answer":"...","explanation":"1-2 sentences"}]}
+Rules:
+- Exactly 3 to 5 questions
+- Prefer multiple_choice with 4 options
+- correct_answer must match one option exactly
+- No diagrams
+- Keep numbers grade-appropriate
+- This is a quick check, not a unit test
+- If "targetMisconceptions" is non-empty, write one question per misconception (the LAST questions). Make the wrong options include the answer a student holding that misconception would choose, and set "misconception_id" to that misconception's id. Do not mention the misconception inside the question text.`;
+
+export async function POST(request: NextRequest) {
+  return withLlmRequestKey(request, async () => {
+  try {
+    const body = (await readJsonBody(request)) as {
+      sessionId?: string;
+      componentId?: string;
+      mode?: string;
+      skill?: string;
+      refresh?: boolean;
+    };
+    setLlmCacheRefresh(body.refresh);
+
+    const sessionId = String(body.sessionId ?? "").trim();
+    const componentId = String(body.componentId ?? "").trim();
+    if (!sessionId || !componentId) {
+      return NextResponse.json(
+        { error: "sessionId and componentId are required" },
+        { status: 400 },
+      );
+    }
+
+    const session = await loadMastery(sessionId);
+    if (!session) {
+      return NextResponse.json({ error: "session not found" }, { status: 404 });
+    }
+
+    const hinted = String(body.skill ?? "").trim().slice(0, 240);
+    const resolved = resolveSkillLabel(session, componentId);
+    // Bug 11: only real skills — catalog LCs (mastery map) or ids this
+    // session already names (results / roadmap). A made-up id would spend an
+    // LLM call and store a junk quiz on the session.
+    if (resolved === componentId && !getStandardIndex().components.has(componentId)) {
+      return NextResponse.json({ error: "unknown skill" }, { status: 400 });
+    }
+    const description = resolved === componentId && hinted ? hinted : resolved;
+    // Known misconceptions for this skill (misconception-index): up to 2
+    // items in the quiz target them.
+    const misconceptions = pickPracticeMisconceptions(
+      componentId,
+      getMisconceptionsForComponent,
+    );
+    // C2: never fabricate. No key / LLM error / invalid or too-short output
+    // -> 502/503 (retryable); nothing is cached, nothing can be graded.
+    if (!hasLlmKey()) {
+      return llmFailureResponse(LLM_QUIZ_FAILED_TEXT, 503);
+    }
+    const isUsable = (r: LlmQuiz) =>
+      parsePracticeQuestions(r.questions, componentId).length >=
+      MIN_PRACTICE_QUESTIONS;
+    let parsed: ReturnType<typeof parsePracticeQuestions> = [];
+    for (let attempt = 1; attempt <= 2 && parsed.length < MIN_PRACTICE_QUESTIONS; attempt++) {
+      try {
+        const llm = await callLlmJson<LlmQuiz>({
+          // Shared cache only for catalog-only prompts: grade + skill + mode.
+          // Never when the skill text came from the client (`body.skill`).
+          cache: resolved !== componentId,
+          cacheIf: isUsable,
+          system: QUIZ_SYSTEM_PROMPT,
+          user: JSON.stringify({
+            grade: session.grade,
+            componentId,
+            skill: description,
+            targetMisconceptions: misconceptions,
+            mode: body.mode ?? "quiz",
+          }),
+        });
+        parsed = parsePracticeQuestions(llm.questions, componentId);
+        if (parsed.length < MIN_PRACTICE_QUESTIONS) {
+          logError(
+            "practice LLM output unusable",
+            new Error(`usable questions: ${parsed.length} (attempt ${attempt})`),
+          );
+          setLlmCacheRefresh(true);
+        }
+      } catch (err) {
+        logError("practice quiz LLM failed", err);
+        if (isNonRetryableLlmError(err)) break;
+        setLlmCacheRefresh(true);
+      }
+    }
+    if (parsed.length < MIN_PRACTICE_QUESTIONS) {
+      return llmFailureResponse(LLM_QUIZ_FAILED_TEXT, 502);
+    }
+    const questions: PracticeQuestion[] = tagMisconceptionItems(
+      parsed.map((q) => ({
+        id: q.id,
+        question: q.question,
+        type: q.type,
+        options: q.options,
+        correct_answer: q.correct_answer,
+        target_component_id: q.target_component_id,
+        explanation: q.explanation,
+      })),
+      misconceptions,
+      parsed.map((q) => q.llmMisconceptionId),
+    );
+
+    await cacheQuiz(sessionId, componentId, { description, questions });
+    return NextResponse.json({
+      sessionId,
+      componentId,
+      description,
+      mode: "quiz",
+      // M4: the answer key stays on the server (cached quiz); /practice/record reveals it.
+      questions: questions.map(publicPracticeQuestion),
+      misconceptions,
+    });
+  } catch (err) {
+    return errorResponse(err);
+  }
+});
+}
